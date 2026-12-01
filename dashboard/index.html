@@ -2108,6 +2108,29 @@
   .spec-k { font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
   .spec-v { font-size: 11.4px; font-weight: 700; color: var(--deep-dark); margin-top: 1px; line-height: 1.3; }
 
+
+  /* CLEAN OVERVIEW SUB-TABS (Market Overview | CEO Lens) */
+  .ov-subtabs {
+    display: inline-flex; gap: 4px; padding: 4px; border-radius: 10px;
+    background: #E8F1F7; border: 1px solid #C8DCE9; margin-bottom: 16px;
+  }
+  .ov-subtabs button {
+    border: none; background: transparent; padding: 8px 18px; border-radius: 7px;
+    font-size: 13px; font-weight: 700; color: #36576E; cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .ov-subtabs button:hover { color: #043248; }
+  .ov-subtabs button.active {
+    background: #FFFFFF; color: #043248; box-shadow: 0 1px 3px rgba(4, 50, 72, 0.10);
+  }
+  .ov-pane { display: none; }
+  .ov-pane.active { display: block; }
+  .ceo-simple-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+    background: #FFFFFF; border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 18px; margin-bottom: 16px;
+  }
+
 </style>
 </head>
 <body>
@@ -2399,10 +2422,6 @@
         <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
         Overview
       </button>
-      <button class="nav-item" id="nav-ceolens" onclick="showView('ceolens', 'CEO Lens &amp; War-Room', 'Tailored Company Blind Spots &amp; Rival Comparator', this)">
-        <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
-        CEO Lens
-      </button>
       <button class="nav-item" id="nav-companies" onclick="showView('companies', 'Company Profiles', 'All 28 Distributors • One by One', this)">
         <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="3" y1="13" x2="21" y2="13"/></svg>
         Company Profiles
@@ -2481,6 +2500,12 @@
 
       <!-- ==================== VIEW 0: EXECUTIVE OVERVIEW ==================== -->
       <section id="view-overview" class="view active">
+        <div class="ov-subtabs" role="tablist">
+          <button class="active" id="ovTabMarket" onclick="switchOvTab('market', this)">Market Overview</button>
+          <button id="ovTabCeo" onclick="switchOvTab('ceo', this)">CEO Lens</button>
+        </div>
+
+        <div id="ov-pane-market" class="ov-pane active">
         <div class="hero-show" id="hs-overview">
           <div class="hs-slide active" style="--img:url('https://images.unsplash.com/photo-1780690165069-32978b08e556?auto=format&fit=crop&w=1800&q=80'); --pos:center 60%;">
             <div class="hs-bg"></div><div class="hs-shade"></div>
@@ -2580,6 +2605,45 @@
             </div>
           </div>
         </div>
+        </div><!-- /ov-pane-market -->
+
+        <!-- SIMPLE & PROFESSIONAL CEO LENS TAB (INSIDE OVERVIEW) -->
+        <div id="ov-pane-ceo" class="ov-pane">
+          <div class="ceo-simple-bar">
+            <label for="ceoCompanySelect" style="font-size:12px; font-weight:700; color:var(--deep-dark);">Company</label>
+            <select id="ceoCompanySelect" class="ceo-lens-select" style="min-width:215px; padding:8px 11px;" onchange="applyCeoLens()"></select>
+            <label for="ceoRivalSelect" style="font-size:12px; font-weight:700; color:var(--deep-dark);">Compare vs.</label>
+            <select id="ceoRivalSelect" class="ceo-lens-select" style="min-width:205px; padding:8px 11px;" onchange="renderCeoCompareChart()"></select>
+            <button class="board-export-btn" style="margin-left:auto;" onclick="exportBoardBrief()" title="Print / Save 1-Page CEO Brief">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+              Board Brief
+            </button>
+          </div>
+
+          <div class="kpi-grid cols-4" id="ceoKpiGrid">
+            <div class="kpi"><div class="kpi-label">Active Models</div><div class="kpi-val" id="ckModels">164</div><div class="kpi-sub" id="ckMix">60 EV • 35 Hybrid • 69 ICE</div></div>
+            <div class="kpi steel"><div class="kpi-label">Avg Brand-New Price</div><div class="kpi-val" id="ckPrice">LKR 28.4M</div><div class="kpi-sub" id="ckPriceSub">18% VAT-Inclusive Base</div></div>
+            <div class="kpi"><div class="kpi-label">Avg MECE Score</div><div class="kpi-val" id="ckScore">79.2</div><div class="kpi-sub" id="ckScoreSub">Out of 100 (6 Pillars)</div></div>
+            <div class="kpi steel"><div class="kpi-label">NEV Readiness</div><div class="kpi-val" id="ckNev">58%</div><div class="kpi-sub" id="ckNevSub">EV + Hybrid Share</div></div>
+          </div>
+
+          <div class="ceo-brief-panel" id="ceoBriefPanel">
+            <div class="ceo-brief-top">
+              <div>
+                <div class="ceo-brief-title" id="ceoBriefTitle">CEO Decision Summary</div>
+                <div class="ceo-brief-sub" id="ceoBriefSub">Tailored portfolio blind spots, launch opportunity, and core moat priority.</div>
+              </div>
+              <span class="badge dark" id="ceoBriefBadge">Executive Summary</span>
+            </div>
+            <div class="ceo-action-grid" id="ceoActionGrid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title" id="ceoCompareTitle">Head-to-Head 6-Pillar MECE Comparison</div>
+            <div class="card-sub">Average vehicle capability score across all 6 MECE pillars compared directly against your selected rival.</div>
+            <div id="ceoCompareChart" style="width:100%; height:340px;"></div>
+          </div>
+        </div><!-- /ov-pane-ceo -->
       </section>
 
 
@@ -2679,103 +2743,7 @@
         </div>
       </section>
 
-      <!-- ==================== DEDICATED TAB: CEO LENS WAR-ROOM ==================== -->
-      <section id="view-ceolens" class="view">
-        <div class="bento-head" id="bh-ceolens">
-          <div class="bento-main">
-            <div class="bento-tag">Proactive Executive War-Room • MRR Decision Studio</div>
-            <h2>CEO <span>Lens</span> &amp; Rival Comparator</h2>
-            <p>Select any of Sri Lanka's 28 official distributors to surface tailored portfolio blind spots, benchmark head-to-head against any rival across 6 MECE pillars, and export a 1-page Board Brief.</p>
-          </div>
-          <div class="bento-side" style="--n:3">
-            <div class="bento-img" style="--img:url('assets/cars/hero_suv.jpg'); --pos:center 55%;"></div>
-            <div class="bento-stat"><b>28</b><span>CEO perspectives</span></div>
-            <div class="bento-stat"><b>164</b><span>models benchmarked</span></div>
-            <div class="bento-stat"><b>6</b><span>MECE pillars</span></div>
-          </div>
-        </div>
-
-        <div class="filter-bar" style="padding:14px 18px; gap:14px;">
-          <label for="ceoCompanySelect" style="font-weight:700; color:var(--deep-dark);">Viewing as CEO of:</label>
-          <select id="ceoCompanySelect" class="ceo-lens-select" style="min-width:220px; padding:8px 12px;" onchange="applyCeoLens()"></select>
-          <label for="ceoRivalSelect" style="font-weight:700; color:var(--deep-dark);">Compare vs. Rival:</label>
-          <select id="ceoRivalSelect" class="ceo-lens-select" style="min-width:210px; padding:8px 12px;" onchange="renderCeoCompareChart()"></select>
-          <button class="board-export-btn" style="margin-left:auto;" onclick="exportBoardBrief()" title="Export 1-Page CEO Board Decision Brief">
-            <svg class="ico" viewBox="0 0 24 24"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-            Export Board Brief
-          </button>
-        </div>
-
-        <div class="kpi-grid cols-4" id="ceoKpiGrid">
-          <div class="kpi"><div class="kpi-label">Active Models</div><div class="kpi-val" id="ckModels">164</div><div class="kpi-sub" id="ckMix">60 EV • 35 Hybrid • 69 ICE</div></div>
-          <div class="kpi steel"><div class="kpi-label">Avg Brand-New Price</div><div class="kpi-val" id="ckPrice">LKR 28.4M</div><div class="kpi-sub" id="ckPriceSub">18% VAT-Inclusive Base</div></div>
-          <div class="kpi"><div class="kpi-label">Avg MECE Score</div><div class="kpi-val" id="ckScore">79.2</div><div class="kpi-sub" id="ckScoreSub">Out of 100 (6 Pillars)</div></div>
-          <div class="kpi steel"><div class="kpi-label">NEV Readiness (EV+Hyb)</div><div class="kpi-val" id="ckNev">58%</div><div class="kpi-sub" id="ckNevSub">Electrified Portfolio Share</div></div>
-        </div>
-
-        <div class="ceo-brief-panel" id="ceoBriefPanel">
-          <div class="ceo-brief-top">
-            <div>
-              <div class="ceo-brief-title" id="ceoBriefTitle">Proactive CEO Decision Radar — Market-Wide Executive Lens</div>
-              <div class="ceo-brief-sub" id="ceoBriefSub">Select any distributor above to unlock tailored blind spots, threat alerts, and 90-day launch bets.</div>
-            </div>
-            <span class="badge dark" id="ceoBriefBadge">MRR Live Intelligence • Dec 2026</span>
-          </div>
-          <div class="ceo-action-grid" id="ceoActionGrid"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-title" id="ceoCompareTitle">Head-to-Head 6-Pillar MECE Benchmark</div>
-          <div class="card-sub">Compare your company's average vehicle capability directly against any Sri Lankan competitor across all 6 MECE pillars.</div>
-          <div id="ceoCompareChart" style="width:100%; height:350px;"></div>
-        </div>
-
-        <div class="card">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
-            <div>
-              <div class="card-title">Monthly Market Pulse &amp; Competitive Threat Alerts</div>
-              <div class="card-sub" style="margin-bottom:0;">Curated monthly triggers—tariff shifts, rival price moves, and franchise handovers requiring board action.</div>
-            </div>
-            <span class="badge">Updated Monthly • Board Subscription Feed</span>
-          </div>
-          <div class="mrr-feed">
-            <div class="mrr-item">
-              <div>
-                <div class="mrr-date">Dec 2026 • Pricing Disruption Alert</div>
-                <div class="mrr-title">Sub-10M LKR EVs Undercutting Entry Petrol Hatchbacks</div>
-                <div class="mrr-desc">JMEV EV3 (Rs 8.50M), Tata Tiago.ev (Rs 8.70M), BYD ATTO 1 (Rs 9.30M) &amp; Honri Boma (Rs 6.50M) now sit below or equal to entry petrol cars.</div>
-              </div>
-              <span class="badge dark">High Impact</span>
-            </div>
-            <div class="mrr-item">
-              <div>
-                <div class="mrr-date">Dec 2026 • Tax Arbitrage Watch</div>
-                <div class="mrr-title">60% EV vs. 100%–120% Petrol Luxury Tax Window Still Open</div>
-                <div class="mrr-desc">EV and PHEV models retain a major CIF-to-showroom tax edge in the Rs 14M–25M Mid-Range SUV band where ICE-only lineups lose share.</div>
-              </div>
-              <span class="badge dark">Policy Watch</span>
-            </div>
-            <div class="mrr-item">
-              <div>
-                <div class="mrr-date">Q4 2026 • Franchise &amp; Dealer Shift</div>
-                <div class="mrr-title">BMW Transition to Mels Automobiles &amp; Deepal / XPeng Entry</div>
-                <div class="mrr-desc">Luxury and upper-mid EV competition is intensifying across Mels (BMW iX1), Prime EV (Deepal S07), and Evolution Auto (XPeng G6).</div>
-              </div>
-              <span class="badge steel">Franchise</span>
-            </div>
-            <div class="mrr-item">
-              <div>
-                <div class="mrr-date">FY 2025/26 • Audited CSE Benchmark</div>
-                <div class="mrr-title">Post-Ban Revenue Surge: DIMO Rs 103.6B &amp; UNIMO Rs 52.4B</div>
-                <div class="mrr-desc">United Motors grew revenue 4.4x and DIMO doubled—creating strong H1 cashflow to invest into H2 Hybrid/EV white-space models.</div>
-              </div>
-              <span class="badge">Financials</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ==================== PHASE 3: COMPANY PROFILES (ONE BY ONE) ==================== -->
+<!-- ==================== PHASE 3: COMPANY PROFILES (ONE BY ONE) ==================== -->
       <section id="view-companies" class="view">
         <div class="hero-show static" id="hs-companies">
           <div class="hs-slide active" style="--img:url('https://images.unsplash.com/photo-1780690146711-750845e57b6e?auto=format&fit=crop&w=1800&q=80'); --pos:center 65%;">
@@ -3733,7 +3701,6 @@
     document.getElementById("topCrumb").textContent = crumb;
     toggleMobileSidebar(false);
     setTimeout(() => {
-      if (id === "ceolens") { renderCeoDecisionBrief(); renderCeoCompareChart(); }
       if (id === "features") applyPfFilters();
       if (id === "ninebox") applyFilters();
       if (id === "quadrant") renderQuadrant(activeSegment);
@@ -4151,6 +4118,18 @@
     const i = lensCompanyIndex();
     if (i >= 0) { coLensShown = activeCeoCompany; openCompany(i); }
   }
+  function switchOvTab(tab, btn) {
+    document.querySelectorAll(".ov-subtabs button").forEach(b => b.classList.remove("active"));
+    if (btn) btn.classList.add("active");
+    document.getElementById("ov-pane-market").classList.toggle("active", tab === "market");
+    document.getElementById("ov-pane-ceo").classList.toggle("active", tab === "ceo");
+    if (tab === "ceo") {
+      updateCeoKpis();
+      renderCeoDecisionBrief();
+      setTimeout(() => renderCeoCompareChart(), 30);
+    }
+  }
+
   function populateCeoDropdowns() {
     const dists = [...new Set(currentData.map(d => d.Distributor))].sort();
     const sel = document.getElementById("ceoCompanySelect");
@@ -4335,8 +4314,11 @@
 
   function exportBoardBrief() {
     const activeNav = document.querySelector(".nav-item.active");
-    if (!activeNav || activeNav.id !== "nav-ceolens") {
-      document.getElementById("nav-ceolens").click();
+    if (!activeNav || activeNav.id !== "nav-overview") {
+      document.getElementById("nav-overview").click();
+    }
+    switchOvTab("ceo", document.getElementById("ovTabCeo"));
+    if (false) {
     }
     setTimeout(() => window.print(), 250);
   }
