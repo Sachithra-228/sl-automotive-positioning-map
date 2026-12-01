@@ -23,3 +23,8 @@ desktop.ini
 
 # Private personal notes (never push)
 private_notes/
+
+# market_intel collector (local DB, downloaded files, secrets)
+market_intel/data/
+.env
+market_intel/exports/
