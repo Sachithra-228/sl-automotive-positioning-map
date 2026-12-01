@@ -1,0 +1,363 @@
+"""Incremental collection pipeline: discover -> decide (hints) -> fetch -> clean -> hash -> version -> extract.
+
+Cost ordering: free hints (sitemap/REST lastmod, ETag) decide WHAT to fetch; the cleaned-content SHA-256
+decides WHETHER anything changed. A failed fetch never touches the last good version.
+"""
+import json
+import re
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from mi import discover as dsc
+from mi.clean import Cleaned, clean_html, diff_blocks, norm_text, sha256
+from mi.db import now
+from mi.extract import extract_vehicle, record_hash
+from mi.safety import host_allowed
+from mi.urlnorm import normalize
+
+STALE_RUN_HOURS = 2
+
+
+class RunLocked(Exception):
+    pass
+
+
+def _dt(s):
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) if s else None
+
+
+class Pipeline:
+    def __init__(self, con, cfg, fetcher, tavily=None, data_dir="data", kind="monitor"):
+        self.con, self.cfg, self.f, self.tav = con, cfg, fetcher, tavily
+        self.data_dir, self.kind = Path(data_dir), kind
+        self.run_id = None
+        self.errors: list[str] = []
+        self._excl = [re.compile(p) for p in cfg["exclude_patterns"]]
+        self._rules = [(re.compile(r["pattern"]), r["category"]) for r in cfg["category_rules"]]
+
+    # ---------- helpers ----------
+    def ev(self, url, event, reason=None):
+        self.con.execute("INSERT INTO url_events(run_id,url,event,reason,ts) VALUES(?,?,?,?,?)",
+                         (self.run_id, url, event, reason, now()))
+
+    def _tx(self):
+        class Tx:
+            def __init__(s, con): s.con = con
+            def __enter__(s): s.con.execute("BEGIN IMMEDIATE"); return s
+            def __exit__(s, et, ev_, tb):
+                s.con.execute("ROLLBACK" if et else "COMMIT"); return False
+        return Tx(self.con)
+
+    def category(self, url, kind):
+        path = urlsplit(url).path
+        for rx, cat in self._rules:
+            if rx.search(path):
+                return cat
+        return self.cfg["category_by_kind"].get(kind or "", "general")
+
+    def _source_id(self):
+        c = self.cfg
+        self.con.execute(
+            "INSERT INTO sources(name,base_url,source_type,enabled,priority,interval_min,config_json) VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(name) DO UPDATE SET base_url=excluded.base_url, source_type=excluded.source_type, "
+            "priority=excluded.priority, interval_min=excluded.interval_min, config_json=excluded.config_json",
+            (c["name"], c["base_url"], c["source_type"], 1, c["priority"], c["interval_min"], json.dumps(c, default=str)))
+        return self.con.execute("SELECT id FROM sources WHERE name=?", (c["name"],)).fetchone()["id"]
+
+    def _acquire(self):
+        # recover from crashed runs: stale heartbeat => mark failed so the unique 'running' slot frees up
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=STALE_RUN_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.con.execute("UPDATE runs SET status='failed', finished_at=?, stats_json='{\"error\":\"stale lock recovered\"}' "
+                         "WHERE source_id=? AND status='running' AND heartbeat<?", (now(), self.sid, cutoff))
+        try:
+            cur = self.con.execute("INSERT INTO runs(source_id,kind,started_at,heartbeat,status) VALUES(?,?,?,?, 'running')",
+                                   (self.sid, self.kind, now(), now()))
+        except sqlite3.IntegrityError:
+            raise RunLocked(f"another run is active for {self.cfg['name']}")
+        self.run_id = cur.lastrowid
+        if self.tav:
+            self.tav.run_id = self.run_id
+
+    def _heartbeat(self):
+        self.con.execute("UPDATE runs SET heartbeat=? WHERE id=?", (now(), self.run_id))
+
+    # ---------- main ----------
+    def run(self) -> dict:
+        self.sid = self._source_id()
+        self._acquire()
+        status, stats = "ok", {}
+        try:
+            self.con.execute("UPDATE sources SET last_checked_at=? WHERE id=?", (now(), self.sid))
+            discovered, totals = self.discover()
+            self.register(discovered)
+            self.process_pages()
+            self.process_files(discovered)
+            stats = self.stats()
+            stats["discovery_totals"] = totals
+            stats["errors"] = self.errors[:50]
+            if self.errors and not stats.get("discovered"):
+                status = "failed"
+            if status == "ok":
+                self.con.execute("UPDATE sources SET last_success_at=? WHERE id=?", (now(), self.sid))
+        except Exception as e:  # keep lock table clean even on bugs
+            status, stats = "failed", {"error": f"{type(e).__name__}: {e}"}
+            raise
+        finally:
+            self.con.execute("UPDATE runs SET status=?, finished_at=?, stats_json=? WHERE id=?",
+                             (status, now(), json.dumps(stats, default=str), self.run_id))
+        return stats
+
+    # ---------- discovery ----------
+    def discover(self):
+        c, base, found, totals = self.cfg, self.cfg["base_url"], [], {}
+        self.discovery_ok = False
+        for m in c["discovery"]:
+            before = len(found)
+            if m == "sitemap":
+                found += dsc.sitemap(self.f, base, self.errors)
+            elif m == "wp_rest":
+                items, totals = dsc.wp_rest(self.f, base, self.errors)
+                found += items
+            elif m == "rss":
+                found += dsc.rss(self.f, base, self.errors)
+            elif m == "tavily_map" and self.tav and self.tav.enabled:
+                found += [dsc.Disc(normalize(u), "tavily_map") for u in self.tav.map(base)]
+            if len(found) > before:
+                self.discovery_ok = True
+        merged: dict[str, dsc.Disc] = {}
+        vias: dict[str, set] = {}
+        for d in found:
+            if not host_allowed(urlsplit(d.url).hostname or "", c["allowed_domains"]):
+                continue
+            vias.setdefault(d.url, set()).add(d.via)
+            cur = merged.get(d.url)
+            if cur is None:
+                merged[d.url] = d
+            else:  # prefer a concrete type + the latest modified hint
+                if not cur.kind or cur.kind == "feed":
+                    cur.kind = d.kind or cur.kind
+                if d.modified and (not cur.modified or d.modified > cur.modified):
+                    cur.modified = d.modified
+                cur.title = cur.title or d.title
+        for u, d in merged.items():
+            d.via = ",".join(sorted(vias[u]))
+        return list(merged.values()), totals
+
+    def register(self, discovered):
+        """Upsert source_pages for html pages; excluded URLs are recorded with a reason, never silently dropped."""
+        seen = set()
+        for d in discovered:
+            if d.kind == "pdf" or d.url.lower().split("?")[0].endswith(".pdf"):
+                continue
+            seen.add(d.url)
+            reason = next((f"pattern {rx.pattern}" for rx in self._excl if rx.search(d.url)), None)
+            if not reason and d.kind in self.cfg["exclude_kinds"]:
+                reason = f"kind {d.kind} excluded"
+            row = self.con.execute("SELECT id,status FROM source_pages WHERE source_id=? AND url=?", (self.sid, d.url)).fetchone()
+            cat = self.category(d.url, d.kind)
+            if row is None:
+                self.con.execute(
+                    "INSERT OR IGNORE INTO source_pages(source_id,url,kind,category,discovered_via,hint_modified,status,exclude_reason,first_seen,last_seen) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (self.sid, d.url, d.kind, cat, d.via, d.modified, "excluded" if reason else "active", reason, now(), now()))
+                self.ev(d.url, "excluded" if reason else "discovered_new", reason)
+            else:
+                st = "excluded" if reason else ("active" if row["status"] in ("removed", "excluded") else row["status"])
+                self.con.execute("UPDATE source_pages SET kind=?,category=?,discovered_via=?,last_seen=?,miss_count=0,status=?,exclude_reason=? "
+                                 "WHERE id=?", (d.kind, cat, d.via, now(), st, reason, row["id"]))
+                # hint_modified is deliberately NOT overwritten here; it is compared against the new hint first
+        self._hints = {d.url: d.modified for d in discovered}
+        if self.discovery_ok:  # only count misses if discovery actually worked
+            rows = self.con.execute("SELECT id,url,miss_count FROM source_pages WHERE source_id=? AND status IN ('active','error')", (self.sid,)).fetchall()
+            for r in rows:
+                if r["url"] not in seen:
+                    mc = r["miss_count"] + 1
+                    if mc >= self.cfg["miss_threshold"]:
+                        self.con.execute("UPDATE source_pages SET miss_count=?, status='removed' WHERE id=?", (mc, r["id"]))
+                        self.ev(r["url"], "removed", f"absent from discovery {mc} runs")
+                    else:
+                        self.con.execute("UPDATE source_pages SET miss_count=? WHERE id=?", (mc, r["id"]))
+
+    # ---------- page processing ----------
+    def _needs_fetch(self, p):
+        hint = self._hints.get(p["url"])
+        if p["last_hash"] is None:
+            return True, "new page"
+        if p["status"] == "error" or p["consecutive_failures"]:
+            return True, "retry after failure"
+        if hint and hint != p["hint_modified"]:
+            return True, "source modified hint changed"
+        last = _dt(p["last_fetched"])
+        verify = timedelta(hours=self.cfg["verify_interval_hours"])
+        if last is None or datetime.now(timezone.utc) - last >= verify:
+            return True, "periodic verify"
+        return False, "hint unchanged"
+
+    def process_pages(self):
+        pages = self.con.execute("SELECT * FROM source_pages WHERE source_id=? AND status IN ('active','error') ORDER BY id", (self.sid,)).fetchall()
+        thin = []
+        for p in pages:
+            need, why = self._needs_fetch(p)
+            if not need:
+                self.ev(p["url"], "unchanged", why)
+                self.con.execute("UPDATE source_pages SET last_checked=? WHERE id=?", (now(), p["id"]))
+                continue
+            self._heartbeat()
+            r = self.f.get(p["url"], etag=p["etag"], last_modified=p["last_modified"])
+            if r.not_modified:
+                self.ev(p["url"], "unchanged", "304 not modified")
+                self.con.execute("UPDATE source_pages SET last_checked=?, last_fetched=?, hint_modified=?, consecutive_failures=0, status='active' WHERE id=?",
+                                 (now(), now(), self._hints.get(p["url"]) or p["hint_modified"], p["id"]))
+                continue
+            if not r.ok:
+                self._fail(p, r)
+                continue
+            ct = r.headers.get("content-type", "")
+            if "html" not in ct and "text" not in ct and ct:
+                self.ev(p["url"], "excluded", f"non-html content-type {ct}")
+                continue
+            cl = clean_html(r.text, p["url"], self.cfg["main_selectors"], self.cfg["strip_selectors"])
+            meta = dict(etag=r.headers.get("etag"), last_modified=r.headers.get("last-modified"))
+            if len(cl.text) < self.cfg["min_chars"] and self.tav and self.tav.enabled and self.cfg["use_tavily_fallback"]:
+                thin.append((p, cl, meta))
+                continue
+            self.store_page(p, cl, "http", meta)
+        if thin:  # one batched Tavily call for all thin/JS pages
+            got = self.tav.extract([p["url"] for p, _, _ in thin])
+            for p, cl, meta in thin:
+                txt = got.get(p["url"])
+                if txt and len(txt) > len(cl.text):
+                    lines = [norm_text(x) for x in txt.split("\n") if norm_text(x)]
+                    cl = Cleaned(cl.title, "\n".join(lines), [(None, "\n".join(lines), sha256("\x1f" + "\n".join(lines)))],
+                                 cl.pdf_links, cl.links, cl.main_found)
+                    self.store_page(p, cl, "tavily", meta)
+                else:
+                    self.store_page(p, cl, "http-thin", meta)
+
+    def _fail(self, p, r):
+        gone = r.status in (404, 410)
+        self.con.execute("UPDATE source_pages SET consecutive_failures=consecutive_failures+1, last_error=?, last_checked=?, "
+                         "status=CASE WHEN ? THEN status ELSE 'error' END, miss_count=miss_count+? WHERE id=?",
+                         (r.error, now(), int(gone), int(gone), p["id"]))
+        if gone:
+            row = self.con.execute("SELECT miss_count FROM source_pages WHERE id=?", (p["id"],)).fetchone()
+            if row["miss_count"] >= self.cfg["miss_threshold"]:
+                self.con.execute("UPDATE source_pages SET status='removed' WHERE id=?", (p["id"],))
+                self.ev(p["url"], "removed", r.error)
+                return
+        self.ev(p["url"], "failed", f"{r.error} (attempts={r.attempts})")
+
+    # ---------- versioning ----------
+    def store_page(self, p, cl: Cleaned, via, meta):
+        h = cl.hash
+        hint = self._hints.get(p["url"])
+        with self._tx():
+            cur = self.con.execute("SELECT * FROM documents WHERE page_id=? AND is_current=1", (p["id"],)).fetchone()
+            upd = ("UPDATE source_pages SET last_hash=?, hint_modified=?, etag=?, last_modified=?, last_checked=?, last_fetched=?, "
+                   "consecutive_failures=0, last_error=NULL, status='active' WHERE id=?")
+            args = (h, hint or p["hint_modified"], meta.get("etag"), meta.get("last_modified"), now(), now(), p["id"])
+            if cur and cur["content_hash"] == h:
+                self.con.execute(upd, args)
+                self.ev(p["url"], "unchanged", "content hash identical")
+                return
+            alias_row = self.con.execute("SELECT * FROM document_aliases WHERE page_id=?", (p["id"],)).fetchone()
+            if alias_row and alias_row["content_hash"] == h and cur is None:
+                self.con.execute(upd, args)
+                self.ev(p["url"], "unchanged", "duplicate content (alias) identical")
+                return
+            dup = self.con.execute(
+                "SELECT d.id FROM documents d WHERE d.content_hash=? AND d.is_current=1 AND d.page_id<>? LIMIT 1", (h, p["id"])).fetchone()
+            if dup:
+                if cur:
+                    self._promote_aliases(cur)
+                    self.con.execute("UPDATE documents SET is_current=0 WHERE id=?", (cur["id"],))
+                    self.con.execute("UPDATE content_blocks SET is_current=0 WHERE document_id=?", (cur["id"],))
+                self.con.execute("INSERT INTO document_aliases(page_id,canonical_doc_id,content_hash,first_seen) VALUES(?,?,?,?) "
+                                 "ON CONFLICT(page_id) DO UPDATE SET canonical_doc_id=excluded.canonical_doc_id, content_hash=excluded.content_hash",
+                                 (p["id"], dup["id"], h, now()))
+                self.con.execute(upd, args)
+                self.ev(p["url"], "skipped_dup", f"same content as document {dup['id']}")
+                return
+            prev = cur or self.con.execute("SELECT * FROM documents WHERE page_id=? ORDER BY version DESC LIMIT 1", (p["id"],)).fetchone()
+            summary = None
+            if prev:
+                old = {r["block_hash"]: (r["heading"], r["text"]) for r in self.con.execute(
+                    "SELECT block_hash,heading,text FROM content_blocks WHERE document_id=?", (prev["id"],))}
+                summary = json.dumps(diff_blocks(old, cl.blocks), ensure_ascii=False)
+            if cur:
+                self._promote_aliases(cur)
+                self.con.execute("UPDATE documents SET is_current=0 WHERE id=?", (cur["id"],))
+                self.con.execute("UPDATE content_blocks SET is_current=0 WHERE document_id=?", (cur["id"],))
+            self.con.execute("DELETE FROM document_aliases WHERE page_id=?", (p["id"],))
+            ver = (prev["version"] + 1) if prev else 1
+            doc_id = self._insert_doc(p["id"], ver, h, cl, via, hint, prev["version"] if prev else None, summary)
+            self.con.execute(upd, args)
+            self.ev(p["url"], "updated" if prev else "new", f"v{ver}")
+        self.after_document(p, doc_id, cl, h)
+
+    def _insert_doc(self, page_id, ver, h, cl, via, hint, prev_ver, summary):
+        cur = self.con.execute(
+            "INSERT INTO documents(page_id,version,content_hash,title,cleaned_text,modified_at_source,retrieved_at,is_current,prev_version,change_summary,fetched_via) "
+            "VALUES(?,?,?,?,?,?,?,1,?,?,?)", (page_id, ver, h, cl.title, cl.text, hint, now(), prev_ver, summary, via))
+        did = cur.lastrowid
+        self.con.executemany("INSERT INTO content_blocks(document_id,ord,heading,text,block_hash,is_current) VALUES(?,?,?,?,?,1)",
+                             [(did, i, b[0], b[1], b[2]) for i, b in enumerate(cl.blocks)])
+        return did
+
+    def _promote_aliases(self, old_doc):
+        """If duplicates relied on this document as canonical, give the first alias page its own copy."""
+        al = self.con.execute("SELECT * FROM document_aliases WHERE canonical_doc_id=? ORDER BY page_id", (old_doc["id"],)).fetchall()
+        if not al:
+            return
+        first = al[0]
+        blocks = self.con.execute("SELECT heading,text,block_hash FROM content_blocks WHERE document_id=? ORDER BY ord", (old_doc["id"],)).fetchall()
+        prev = self.con.execute("SELECT MAX(version) v FROM documents WHERE page_id=?", (first["page_id"],)).fetchone()["v"] or 0
+        cl = Cleaned(old_doc["title"], old_doc["cleaned_text"], [(b["heading"], b["text"], b["block_hash"]) for b in blocks])
+        new_id = self._insert_doc(first["page_id"], prev + 1, old_doc["content_hash"], cl, "promoted-from-alias",
+                                  old_doc["modified_at_source"], prev or None, None)
+        self.con.execute("DELETE FROM document_aliases WHERE page_id=?", (first["page_id"],))
+        self.con.execute("UPDATE document_aliases SET canonical_doc_id=? WHERE canonical_doc_id=?", (new_id, old_doc["id"]))
+
+    # ---------- structured extraction ----------
+    def after_document(self, p, doc_id, cl: Cleaned, h):
+        ex = self.cfg["extractors"].get(p["category"])
+        if ex == "vehicle":
+            out = extract_vehicle(self.cfg["company"] or self.cfg["name"], self.cfg["brand"], p["url"], cl.title, cl.text, cl.pdf_links)
+            if out:
+                rec, payload = out
+                rh = record_hash(payload)
+                with self._tx():
+                    self.con.execute("UPDATE extracted_records SET is_current=0 WHERE source_url=? AND record_type='vehicle' AND content_hash<>?", (p["url"], rh))
+                    self.con.execute(
+                        "INSERT OR IGNORE INTO extracted_records(source_id,document_id,record_type,payload,source_url,price,currency,price_type,price_observed_at,retrieved_at,content_hash,status,is_current) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                        (self.sid, doc_id, "vehicle", payload, p["url"], rec.price, rec.currency, rec.price_type,
+                         now() if rec.price else None, now(), rh, "validated"))
+                    self.con.execute("UPDATE extracted_records SET is_current=1 WHERE source_url=? AND record_type='vehicle' AND content_hash=?", (p["url"], rh))
+            else:
+                self.ev(p["url"], "extract_failed", "vehicle extractor produced no valid record")
+        self._page_pdf_links = getattr(self, "_page_pdf_links", set()) | set(cl.pdf_links)
+
+    # ---------- files ----------
+    def process_files(self, discovered):
+        from mi.files import FileProcessor
+        cands = {d.url: d.modified for d in discovered if d.kind == "pdf" or d.url.lower().split("?")[0].endswith(".pdf")}
+        for r in self.con.execute("SELECT DISTINCT source_url FROM dataset_files WHERE source_id=? AND is_current=1", (self.sid,)):
+            cands.setdefault(r[0], None)   # known files are always re-checked (cheaply), not only when a page changes
+        for u in getattr(self, "_page_pdf_links", set()):
+            u = normalize(u)
+            if host_allowed(urlsplit(u).hostname or "", self.cfg["allowed_domains"]):
+                cands.setdefault(u, None)
+        FileProcessor(self).run(cands)
+
+    # ---------- reporting ----------
+    def stats(self) -> dict:
+        rows = self.con.execute("SELECT event,COUNT(*) n FROM url_events WHERE run_id=? GROUP BY event", (self.run_id,)).fetchall()
+        s = {r["event"]: r["n"] for r in rows}
+        s["discovered"] = self.con.execute("SELECT COUNT(*) n FROM source_pages WHERE source_id=?", (self.sid,)).fetchone()["n"]
+        s["http_requests"] = self.f.request_count
+        t = self.con.execute("SELECT COUNT(*) n, COALESCE(SUM(credits),0) c FROM api_calls WHERE run_id=?", (self.run_id,)).fetchone()
+        s["tavily_calls"], s["tavily_credits"] = t["n"], t["c"]
+        return s

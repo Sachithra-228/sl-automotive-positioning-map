@@ -1,0 +1,61 @@
+name: Toyota Lanka
+base_url: https://www.toyota.lk/
+source_type: official_company
+priority: high
+interval_min: 180
+company: Toyota Lanka
+brand: Toyota
+allowed_domains: [toyota.lk]
+
+# free discovery first; add `tavily_map` only for sites without sitemap/REST/RSS
+discovery: [sitemap, wp_rest, rss]
+
+min_delay: 1.5          # seconds between requests to the host
+verify_interval_hours: 168
+miss_threshold: 3
+min_chars: 200
+
+# nothing is dropped silently: excluded URLs are stored with the reason
+exclude_patterns:
+  - '/wp-admin/'
+  - '/wp-login'
+  - '[?&]s='
+  - '/thank-you/'
+  - '/customer-cabinet/'
+  - '/book-a-service(-latepoint)?/$'
+  - '/book-a-test-drive/$'
+  - '/sales-enquiry/$'
+  - '/enquiry-for-spare-parts/$'
+  - '/trade-in-valuation-request/$'
+  - '/application-trainee-program/$'
+exclude_kinds: [our_team]
+
+category_by_kind:
+  vehicle-model: vehicle
+  toyota_promotion: promotion
+  post: news
+  awards: company
+  page: general
+category_rules:
+  - {pattern: '/(locate-a-branch|branch-network|contact)/', category: dealer_location}
+  - {pattern: '/(spare-parts|tyre-zone)/', category: spare_parts}
+  - {pattern: '/(maintenance-services|body-and-paint|inspections|special-service-campaign|book-a-service)', category: service}
+  - {pattern: '/oem-warranty/', category: warranty}
+  - {pattern: '/(model-brochures|compare-models|payment-calculator)', category: vehicle_resource}
+  - {pattern: '/(toyota-hybrid-electric|toyota-electrification|toyota-battery-electric)/', category: powertrain}
+  - {pattern: '/(promotions|newsroom)/', category: promotion}
+  - {pattern: '/(about-us|sustainability|careers)', category: company}
+
+extractors:
+  vehicle: vehicle
+
+# brochure file-name token -> model_key, only for brochures not linked from a model page (stored as confidence=medium)
+model_aliases:
+  lc300: toyota-land-cruiser-300
+  rav4: toyota-rav-4-2026
+  lc250: toyota-land-cruiser-250
+  prado: toyota-land-cruiser-250
+
+# third-party URLs that are the company's own official channels (price evidence is then labelled official_promo)
+official_url_patterns:
+  - facebook.com/ToyotaLanka
